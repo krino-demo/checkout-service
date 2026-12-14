@@ -1,0 +1,99 @@
+# Builds, scans and deploys checkout-service. The scan is the one Krino's docs ask for. Every
+# action is pinned by commit SHA, as the organisation requires.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  # Weekly, so Krino's backfill has history.
+  schedule:
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  # A release is built under its own tag, so it never replaces the image main built for the same
+  # commit, which may be the one deployed.
+  TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # One platform and no attestations, so GHCR holds a plain manifest and its digest is the one
+      # Cloud Run records.
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+
+      # The documented scan, after pushing, so Metadata.RepoDigests holds the digest. The
+      # credentials let Trivy read the package while GHCR still has it private.
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
+          format: json
+          output: trivy.json
+          list-all-pkgs: true
+          scanners: vuln
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ env.TAG }}
+          format: cyclonedx
+          output: sbom.cdx.json
+          skip-setup-trivy: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: krino-scan
+          path: |
+            trivy.json
+            sbom.cdx.json
+
+  # Deploys through Artifact Registry's remote repository in front of ghcr.io, by the digest GHCR
+  # gave. Cloud Run checks what it pulls against that digest, so a successful deploy shows the
+  # remote kept it. The remote pulls without signing in, so the package must be public.
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOYER }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Deploy
+        env:
+          IMAGE: ${{ vars.GCP_GHCR_REMOTE }}/${{ github.repository }}@${{ needs.build.outputs.digest }}
+        run: >-
+          gcloud run deploy "${{ vars.CLOUD_RUN_SERVICE }}" --image="$IMAGE"
+          --project="${{ vars.CLOUD_RUN_PROJECT }}" --region="${{ vars.CLOUD_RUN_REGION }}" --quiet
